@@ -203,15 +203,17 @@ fn record_thread(
     };
 
     let mut chunker = Chunker::new();
-    let mut analyzed = 0usize; // raw index up to which frames were measured
-    let mut piece_start = 0usize; // raw index where the current piece starts
+    // Raw index up to which frames were measured. With chunking, audio already
+    // handed to `on_chunk` is removed from `buf`, so the current piece always
+    // starts at index 0 and memory stays bounded on long dictations.
+    let mut analyzed = 0usize;
     let mut frames: Vec<f32> = Vec::new(); // loudness of each frame in the current piece
 
     loop {
         match stop_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let b = buf.lock().unwrap();
+                let mut b = buf.lock().unwrap();
                 while analyzed + frame_len <= b.len() {
                     let r = rms(&b[analyzed..analyzed + frame_len]);
                     chunker.observe(r);
@@ -223,10 +225,10 @@ fn record_thread(
                 }
                 if let Some(cb) = &on_chunk {
                     if let Some(cut) = chunker.find_cut(&frames) {
-                        let end = piece_start + cut * frame_len;
-                        let piece = b[piece_start..end].to_vec();
+                        let end = cut * frame_len;
+                        let piece: Vec<f32> = b.drain(..end).collect();
                         drop(b);
-                        piece_start = end;
+                        analyzed -= end;
                         frames.drain(..cut);
                         cb(to_recording(&piece));
                     }
@@ -237,7 +239,7 @@ fn record_thread(
     drop(stream);
 
     let raw = std::mem::take(&mut *buf.lock().unwrap());
-    Ok(to_recording(&raw[piece_start.min(raw.len())..]))
+    Ok(to_recording(&raw))
 }
 
 fn build<T>(

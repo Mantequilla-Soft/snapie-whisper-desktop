@@ -48,17 +48,35 @@
     });
   });
 
-  // Chunking mode: show the end of the text transcribed so far.
+  const msg = document.getElementById('msg');
+  let state = 'recording';
+
+  // Show as much of the END of `text` as fits, with "…" in front. Works on
+  // Unicode code points (never splits an emoji) and measures the real width,
+  // so the newest words are always the ones left visible.
+  function showTail(text) {
+    const cps = Array.from(text.trim());
+    msg.textContent = cps.join('');
+    if (msg.clientWidth === 0 || msg.scrollWidth <= msg.clientWidth) return;
+    let lo = 1, hi = cps.length; // smallest start index that fits
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      msg.textContent = '…' + cps.slice(mid).join('').trimStart();
+      if (msg.scrollWidth <= msg.clientWidth) hi = mid; else lo = mid + 1;
+    }
+    msg.textContent = '…' + cps.slice(lo).join('').trimStart();
+  }
+
+  // Chunking mode: preview the text transcribed so far, but only while
+  // listening. Once finishing, keep the "Finishing…" status on screen.
   listen('pill-text', (e) => {
-    const t = String(e.payload).trim();
-    const max = 38;
-    document.getElementById('msg').textContent = t.length > max ? '…' + t.slice(-max).trimStart() : t;
+    if (state === 'recording' || state === 'locked') showTail(String(e.payload));
   });
 
   listen('pill-state', (e) => {
-    const { state, message } = e.payload;
+    state = e.payload.state;
     document.getElementById('pill').className = 'pill ' + state;
-    document.getElementById('msg').textContent = message;
+    msg.textContent = e.payload.message;
     if (state === 'recording') levels.fill(0);
   });
 </script>
