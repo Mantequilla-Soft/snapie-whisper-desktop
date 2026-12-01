@@ -21,7 +21,7 @@
   .bars { display: flex; align-items: center; gap: 3px; height: 24px; flex: none; }
   .bars span { width: 3px; height: 4px; border-radius: 2px; background: #f4efe9; transition: height 60ms linear; }
   .transcribing .bars, .error .bars { display: none; }
-  .msg { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0.9; }
+  .msg { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0.9; }
   @keyframes pulse { 50% { opacity: 0.35; } }
   @keyframes spin { to { transform: rotate(360deg); } }
 </style>
@@ -46,6 +46,13 @@
       const v = levels[i] * (0.6 + 0.4 * Math.sin(i * 1.7));
       b.style.height = Math.max(4, Math.min(24, 4 + Math.abs(v) * 28)) + 'px';
     });
+  });
+
+  // Chunking mode: show the end of the text transcribed so far.
+  listen('pill-text', (e) => {
+    const t = String(e.payload).trim();
+    const max = 38;
+    document.getElementById('msg').textContent = t.length > max ? '…' + t.slice(-max).trimStart() : t;
   });
 
   listen('pill-state', (e) => {

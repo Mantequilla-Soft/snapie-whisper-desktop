@@ -17,6 +17,8 @@ pub struct Config {
     pub hotkey: String,
     /// Put the previous clipboard text back after pasting.
     pub restore_clipboard: bool,
+    /// Send audio in pieces at natural pauses while the user is still talking.
+    pub chunking: bool,
 }
 
 impl Default for Config {
@@ -28,6 +30,7 @@ impl Default for Config {
             prompt: "Hive, Snapie, 3Speak".into(),
             hotkey: default_hotkey().into(),
             restore_clipboard: true,
+            chunking: false,
         }
     }
 }

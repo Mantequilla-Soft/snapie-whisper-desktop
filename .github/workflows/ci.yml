@@ -1,6 +1,6 @@
 name: CI
 
-# Compile and lint on all three platforms for every push and pull request.
+# Compile, lint and test on all three platforms for every push and pull request.
 on:
   push:
     branches: [main]
@@ -38,3 +38,7 @@ jobs:
       - name: Clippy
         working-directory: src-tauri
         run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        working-directory: src-tauri
+        run: cargo test --lib

@@ -1,5 +1,8 @@
 //! Microphone capture with cpal. The cpal stream is not `Send` on every
 //! platform, so it lives on its own thread for the length of a recording.
+//!
+//! With chunking on, the recording is also cut at natural pauses while the
+//! user is still talking, and each piece is handed to `on_chunk` right away.
 
 use anyhow::{anyhow, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -10,6 +13,19 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 const TARGET_RATE: u32 = 16_000;
+/// Analysis frame: 50 ms.
+const FRAMES_PER_SEC: usize = 20;
+/// A piece is at least this long before we look for a pause to cut at...
+const CHUNK_MIN_FRAMES: usize = 4 * FRAMES_PER_SEC;
+/// ...and is cut at the quietest recent moment if no pause comes by this length.
+const CHUNK_MAX_FRAMES: usize = 15 * FRAMES_PER_SEC;
+/// A pause is this many quiet frames in a row (300 ms).
+const PAUSE_FRAMES: usize = 6;
+/// When forced to cut, look this far back for the quietest frame (1.5 s).
+const FORCED_CUT_WINDOW: usize = 30;
+/// Below this loudness (RMS) in every 50 ms window, a recording is treated as
+/// silence and not uploaded. Whisper tends to invent text for pure silence.
+const SPEECH_RMS: f32 = 0.006;
 
 pub struct Recording {
     /// Mono samples at 16 kHz.
@@ -19,6 +35,19 @@ pub struct Recording {
 impl Recording {
     pub fn seconds(&self) -> f32 {
         self.samples.len() as f32 / TARGET_RATE as f32
+    }
+
+    /// Whether any 50 ms window is loud enough to be speech.
+    pub fn has_speech(&self) -> bool {
+        self.samples
+            .chunks(TARGET_RATE as usize / FRAMES_PER_SEC)
+            .any(|w| rms(w) >= SPEECH_RMS)
+    }
+
+    /// This recording followed by `next`.
+    pub fn append(mut self, next: Recording) -> Recording {
+        self.samples.extend(next.samples);
+        self
     }
 
     pub fn to_wav(&self) -> Result<Vec<u8>> {
@@ -40,6 +69,8 @@ impl Recording {
     }
 }
 
+pub type OnChunk = Box<dyn Fn(Recording) + Send + 'static>;
+
 pub struct Recorder {
     stop_tx: Sender<()>,
     handle: JoinHandle<Result<Recording>>,
@@ -47,11 +78,13 @@ pub struct Recorder {
 
 impl Recorder {
     /// Starts recording from the default input device. `on_level` gets a 0..1
-    /// loudness value about 20 times a second, for the pill's meter.
-    pub fn start(on_level: impl Fn(f32) + Send + 'static) -> Result<Self> {
+    /// loudness value about 20 times a second, for the pill's meter. With
+    /// `on_chunk`, finished pieces are handed over while recording continues.
+    pub fn start(on_level: impl Fn(f32) + Send + 'static, on_chunk: Option<OnChunk>) -> Result<Self> {
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
-        let handle = std::thread::spawn(move || record_thread(stop_rx, ready_tx, on_level));
+        let handle =
+            std::thread::spawn(move || record_thread(stop_rx, ready_tx, on_level, on_chunk));
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => Ok(Self { stop_tx, handle }),
             Ok(Err(e)) => Err(e),
@@ -59,6 +92,8 @@ impl Recorder {
         }
     }
 
+    /// Stops recording and returns the audio not yet handed to `on_chunk`
+    /// (all of it when chunking is off).
     pub fn stop(self) -> Result<Recording> {
         let _ = self.stop_tx.send(());
         self.handle
@@ -67,10 +102,65 @@ impl Recorder {
     }
 }
 
+fn rms(w: &[f32]) -> f32 {
+    if w.is_empty() {
+        return 0.0;
+    }
+    (w.iter().map(|s| s * s).sum::<f32>() / w.len() as f32).sqrt()
+}
+
+/// Finds where to cut the current piece, from per-frame loudness.
+struct Chunker {
+    /// Background noise level, tracked so the pause threshold adapts to the room.
+    noise_floor: f32,
+}
+
+impl Chunker {
+    fn new() -> Self {
+        Self { noise_floor: 0.01 }
+    }
+
+    fn observe(&mut self, frame_rms: f32) {
+        if frame_rms < self.noise_floor {
+            self.noise_floor = frame_rms.max(0.0005);
+        } else {
+            // Rise slowly, so speech doesn't drag the floor up.
+            self.noise_floor += (frame_rms - self.noise_floor) * 0.002;
+        }
+    }
+
+    fn quiet(&self) -> f32 {
+        (self.noise_floor * 3.0).clamp(0.003, 0.05)
+    }
+
+    /// How many frames of the current piece to cut off now, if any.
+    fn find_cut(&self, frames: &[f32]) -> Option<usize> {
+        let n = frames.len();
+        if n >= CHUNK_MIN_FRAMES {
+            let quiet = self.quiet();
+            if frames[n - PAUSE_FRAMES..].iter().all(|r| *r < quiet) {
+                // Cut in the middle of the pause.
+                return Some(n - PAUSE_FRAMES / 2);
+            }
+        }
+        if n >= CHUNK_MAX_FRAMES {
+            let start = n - FORCED_CUT_WINDOW;
+            let (i, _) = frames[start..]
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap();
+            return Some(start + i + 1);
+        }
+        None
+    }
+}
+
 fn record_thread(
     stop_rx: Receiver<()>,
     ready_tx: Sender<Result<()>>,
     on_level: impl Fn(f32),
+    on_chunk: Option<OnChunk>,
 ) -> Result<Recording> {
     let buf: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(48_000 * 30)));
     let setup = (|| -> Result<(cpal::Stream, u32, u16)> {
@@ -105,17 +195,41 @@ fn record_thread(
         }
     };
 
-    // Report loudness until told to stop.
-    let window = (rate as usize / 20) * channels as usize;
+    let channels = channels as usize;
+    // Raw (interleaved, device-rate) samples per 50 ms analysis frame.
+    let frame_len = (rate as usize / FRAMES_PER_SEC).max(1) * channels;
+    let to_recording = |raw: &[f32]| Recording {
+        samples: resample(&downmix(raw, channels), rate, TARGET_RATE),
+    };
+
+    let mut chunker = Chunker::new();
+    let mut analyzed = 0usize; // raw index up to which frames were measured
+    let mut piece_start = 0usize; // raw index where the current piece starts
+    let mut frames: Vec<f32> = Vec::new(); // loudness of each frame in the current piece
+
     loop {
         match stop_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let b = buf.lock().unwrap();
-                let tail = &b[b.len().saturating_sub(window)..];
-                if !tail.is_empty() {
-                    let rms = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
-                    on_level((rms * 8.0).min(1.0));
+                while analyzed + frame_len <= b.len() {
+                    let r = rms(&b[analyzed..analyzed + frame_len]);
+                    chunker.observe(r);
+                    frames.push(r);
+                    analyzed += frame_len;
+                }
+                if let Some(last) = frames.last() {
+                    on_level((last * 8.0).min(1.0));
+                }
+                if let Some(cb) = &on_chunk {
+                    if let Some(cut) = chunker.find_cut(&frames) {
+                        let end = piece_start + cut * frame_len;
+                        let piece = b[piece_start..end].to_vec();
+                        drop(b);
+                        piece_start = end;
+                        frames.drain(..cut);
+                        cb(to_recording(&piece));
+                    }
                 }
             }
         }
@@ -123,10 +237,7 @@ fn record_thread(
     drop(stream);
 
     let raw = std::mem::take(&mut *buf.lock().unwrap());
-    let mono = downmix(&raw, channels as usize);
-    Ok(Recording {
-        samples: resample(&mono, rate, TARGET_RATE),
-    })
+    Ok(to_recording(&raw[piece_start.min(raw.len())..]))
 }
 
 fn build<T>(
@@ -184,4 +295,73 @@ fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOUD: f32 = 0.1;
+    const QUIET: f32 = 0.001;
+
+    fn settled() -> Chunker {
+        let mut c = Chunker::new();
+        for _ in 0..40 {
+            c.observe(QUIET);
+        }
+        c
+    }
+
+    #[test]
+    fn no_cut_before_minimum_length() {
+        let c = settled();
+        let mut frames = vec![LOUD; CHUNK_MIN_FRAMES - 10];
+        frames.extend([QUIET; PAUSE_FRAMES]);
+        assert_eq!(c.find_cut(&frames), None);
+    }
+
+    #[test]
+    fn cuts_in_the_middle_of_a_pause() {
+        let c = settled();
+        let mut frames = vec![LOUD; CHUNK_MIN_FRAMES];
+        frames.extend([QUIET; PAUSE_FRAMES]);
+        let n = frames.len();
+        assert_eq!(c.find_cut(&frames), Some(n - PAUSE_FRAMES / 2));
+    }
+
+    #[test]
+    fn no_cut_while_still_talking() {
+        let c = settled();
+        let frames = vec![LOUD; CHUNK_MIN_FRAMES + 40];
+        assert_eq!(c.find_cut(&frames), None);
+    }
+
+    #[test]
+    fn forced_cut_at_quietest_recent_frame() {
+        let c = settled();
+        let mut frames = vec![LOUD; CHUNK_MAX_FRAMES];
+        let dip = CHUNK_MAX_FRAMES - 10;
+        frames[dip] = 0.02; // a short dip, not a full pause
+        assert_eq!(c.find_cut(&frames), Some(dip + 1));
+    }
+
+    #[test]
+    fn pause_threshold_adapts_to_background_noise() {
+        // In a noisy room (floor ~0.02), 0.03 counts as a pause.
+        let mut c = Chunker::new();
+        for _ in 0..40 {
+            c.observe(0.02);
+        }
+        let mut frames = vec![0.2; CHUNK_MIN_FRAMES];
+        frames.extend([0.03; PAUSE_FRAMES]);
+        assert!(c.find_cut(&frames).is_some());
+    }
+
+    #[test]
+    fn silence_is_not_speech() {
+        assert!(!Recording { samples: vec![0.0005; 16_000] }.has_speech());
+        let mut s = vec![0.0; 16_000];
+        s[8000..8800].iter_mut().enumerate().for_each(|(i, v)| *v = if i % 2 == 0 { 0.2 } else { -0.2 });
+        assert!(Recording { samples: s }.has_speech());
+    }
 }

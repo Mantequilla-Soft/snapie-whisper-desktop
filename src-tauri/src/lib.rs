@@ -4,7 +4,7 @@ mod config;
 mod paste;
 mod pill;
 
-use audio::Recorder;
+use audio::{Recorder, Recording};
 use config::Config;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -20,8 +20,76 @@ const MIN_SECONDS: f32 = 0.3;
 
 enum Phase {
     Idle,
-    Recording { rec: Recorder, started: Instant, locked: bool },
+    Recording { rec: Recorder, started: Instant, locked: bool, chunks: Option<ChunkJob> },
     Busy,
+}
+
+/// Uploads pieces of a dictation one after another while the user talks.
+struct ChunkJob {
+    tx: tokio::sync::mpsc::UnboundedSender<Recording>,
+    worker: tauri::async_runtime::JoinHandle<ChunkResult>,
+}
+
+struct ChunkResult {
+    text: String,
+    /// Set when some audio couldn't be transcribed.
+    error: Option<String>,
+}
+
+/// Custom words plus the end of what was said so far, so Whisper continues
+/// the sentence with matching names, casing and punctuation.
+fn chained_prompt(custom: &str, so_far: &str) -> String {
+    const TAIL_CHARS: usize = 200;
+    let tail: String = {
+        let chars: Vec<char> = so_far.chars().collect();
+        chars[chars.len().saturating_sub(TAIL_CHARS)..].iter().collect()
+    };
+    format!("{} {}", custom.trim(), tail.trim()).trim().to_string()
+}
+
+fn start_chunk_job(app: &AppHandle, cfg: Config) -> ChunkJob {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Recording>();
+    let app = app.clone();
+    let worker = tauri::async_runtime::spawn(async move {
+        let mut text = String::new();
+        // Audio whose upload failed; it's retried together with the next piece.
+        let mut pending: Option<Recording> = None;
+        let mut error = None;
+        while let Some(piece) = rx.recv().await {
+            let piece = match pending.take() {
+                Some(p) => p.append(piece),
+                None => piece,
+            };
+            if !piece.has_speech() {
+                continue;
+            }
+            let prompt = chained_prompt(&cfg.prompt, &text);
+            let result = match piece.to_wav() {
+                Ok(wav) => api::transcribe(&cfg, wav, &prompt).await,
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(t) => {
+                    let t = t.trim();
+                    if !t.is_empty() {
+                        if !text.is_empty() {
+                            text.push(' ');
+                        }
+                        text.push_str(t);
+                        pill::set_text(&app, &text);
+                    }
+                    error = None;
+                }
+                Err(e) => {
+                    eprintln!("snapie-whisper: chunk failed, will retry with the next piece: {e}");
+                    error = Some(e.to_string());
+                    pending = Some(piece);
+                }
+            }
+        }
+        ChunkResult { text, error }
+    });
+    ChunkJob { tx, worker }
 }
 
 struct AppState {
@@ -40,11 +108,22 @@ fn state(app: &AppHandle) -> tauri::State<'_, AppState> {
 /// hotkey press or toggle, instead of stopping when the key is released.
 fn start_recording(app: &AppHandle, phase: &mut Phase, locked: bool) -> Result<(), String> {
     let handle = app.clone();
-    let rec = Recorder::start(move |lvl| {
-        let _ = handle.emit_to("pill", "level", lvl);
-    })
+    let cfg = state(app).cfg.lock().unwrap().clone();
+    let chunks = cfg.chunking.then(|| start_chunk_job(app, cfg));
+    let on_chunk: Option<audio::OnChunk> = chunks.as_ref().map(|job| {
+        let tx = job.tx.clone();
+        Box::new(move |piece: Recording| {
+            let _ = tx.send(piece);
+        }) as audio::OnChunk
+    });
+    let rec = Recorder::start(
+        move |lvl| {
+            let _ = handle.emit_to("pill", "level", lvl);
+        },
+        on_chunk,
+    )
     .map_err(|e| format!("Mic error: {e}"))?;
-    *phase = Phase::Recording { rec, started: Instant::now(), locked };
+    *phase = Phase::Recording { rec, started: Instant::now(), locked, chunks };
     if locked {
         pill::set_state(app, "locked", "Listening… toggle again to finish");
     } else {
@@ -111,11 +190,11 @@ fn on_released(app: &AppHandle) {
 }
 
 fn finish(app: &AppHandle) {
-    let rec = {
+    let (rec, chunks) = {
         let st = state(app);
         let mut phase = st.phase.lock().unwrap();
         match std::mem::replace(&mut *phase, Phase::Busy) {
-            Phase::Recording { rec, .. } => rec,
+            Phase::Recording { rec, chunks, .. } => (rec, chunks),
             other => {
                 *phase = other;
                 return;
@@ -124,7 +203,7 @@ fn finish(app: &AppHandle) {
     };
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let result = transcribe_and_paste(&app, rec).await;
+        let result = transcribe_and_paste(&app, rec, chunks).await;
         if let Err(e) = result {
             flash_error(&app, e.to_string());
         }
@@ -132,9 +211,28 @@ fn finish(app: &AppHandle) {
     });
 }
 
-async fn transcribe_and_paste(app: &AppHandle, rec: Recorder) -> anyhow::Result<()> {
+async fn transcribe_and_paste(
+    app: &AppHandle,
+    rec: Recorder,
+    chunks: Option<ChunkJob>,
+) -> anyhow::Result<()> {
     let recording = tauri::async_runtime::spawn_blocking(move || rec.stop()).await??;
+    // With chunking, `recording` is only the last piece; earlier ones went to the worker.
+    if let Some(job) = chunks {
+        pill::set_state(app, "transcribing", "Finishing…");
+        let _ = job.tx.send(recording);
+        drop(job.tx);
+        let result = job.worker.await?;
+        return deliver(app, result.text, result.error).await;
+    }
+
     if recording.seconds() < MIN_SECONDS {
+        pill::hide(app);
+        return Ok(());
+    }
+    if !recording.has_speech() {
+        pill::set_state(app, "error", "Didn't catch anything");
+        tokio_sleep(1200).await;
         pill::hide(app);
         return Ok(());
     }
@@ -156,16 +254,24 @@ async fn transcribe_and_paste(app: &AppHandle, rec: Recorder) -> anyhow::Result<
     }
 
     let wav = recording.to_wav()?;
-    let text = api::transcribe(&cfg, wav).await?;
+    let text = api::transcribe(&cfg, wav, &cfg.prompt).await?;
+    deliver(app, text, None).await
+}
+
+/// Pastes the finished text. `warning` is shown afterwards if some audio was lost.
+async fn deliver(app: &AppHandle, text: String, warning: Option<String>) -> anyhow::Result<()> {
     let text = text.trim().to_string();
     if text.is_empty() {
+        if let Some(w) = warning {
+            return Err(anyhow::anyhow!(w));
+        }
         pill::set_state(app, "error", "Didn't catch anything");
         tokio_sleep(1200).await;
         pill::hide(app);
         return Ok(());
     }
 
-    let restore = cfg.restore_clipboard;
+    let restore = state(app).cfg.lock().unwrap().restore_clipboard;
     let t = text.clone();
     let outcome = if paste::accessibility_trusted(false) {
         pill::hide(app);
@@ -181,6 +287,9 @@ async fn transcribe_and_paste(app: &AppHandle, rec: Recorder) -> anyhow::Result<
         pill::show(app);
         tokio_sleep(4000).await;
         pill::hide(app);
+    }
+    if let Some(w) = warning {
+        flash_error(app, format!("Part of the dictation was lost: {w}"));
     }
     Ok(())
 }
@@ -289,7 +398,7 @@ async fn test_connection(cfg: Config) -> Result<String, String> {
     // Half a second of silence checks that the key is accepted.
     let silence = audio::Recording { samples: vec![0.0; 8000] };
     let wav = silence.to_wav().map_err(|e| e.to_string())?;
-    api::transcribe(&cfg, wav).await.map_err(|e| e.to_string())?;
+    api::transcribe(&cfg, wav, "").await.map_err(|e| e.to_string())?;
     Ok(if status.busy {
         format!(
             "Connected, key works. Server is busy (about {}s per clip).",
