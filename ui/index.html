@@ -60,6 +60,9 @@
 
   <label class="check"><input type="checkbox" id="restore_clipboard"> Restore my clipboard after pasting</label>
 
+  <label class="check"><input type="checkbox" id="chunking"> Start transcribing while I talk</label>
+  <div class="hint">Faster for long dictation: audio is sent in pieces at natural pauses, and you see the text appear as you speak. Accuracy can be slightly lower where pieces join.</div>
+
   <div class="actions">
     <button class="primary" id="save">Save</button>
     <button id="test">Test connection</button>
@@ -86,6 +89,7 @@
     const cfg = {};
     fields.forEach((f) => (cfg[f] = $(f).value.trim()));
     cfg.restore_clipboard = $('restore_clipboard').checked;
+    cfg.chunking = $('chunking').checked;
     return cfg;
   }
   function say(text, cls) { const s = $('status'); s.textContent = text; s.className = cls || ''; }
@@ -102,6 +106,7 @@
     const cfg = await invoke('get_config');
     fields.forEach((f) => ($(f).value = cfg[f] ?? ''));
     $('restore_clipboard').checked = !!cfg.restore_clipboard;
+    $('chunking').checked = !!cfg.chunking;
     if (mac) refreshAx();
   }
   async function refreshAx() {

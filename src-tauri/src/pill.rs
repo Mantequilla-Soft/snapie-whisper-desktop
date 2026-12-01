@@ -8,7 +8,7 @@
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, LogicalPosition, Manager};
 
-const W: f64 = 240.0;
+const W: f64 = 340.0;
 const H: f64 = 56.0;
 const BOTTOM_MARGIN: f64 = 90.0;
 
@@ -24,6 +24,11 @@ pub fn set_state(app: &AppHandle, state: &'static str, message: impl Into<String
         "pill-state",
         PillState { state, message: message.into() },
     );
+}
+
+/// Live preview of the text transcribed so far (chunking mode).
+pub fn set_text(app: &AppHandle, text: &str) {
+    let _ = app.emit_to("pill", "pill-text", text);
 }
 
 pub fn show(app: &AppHandle) {

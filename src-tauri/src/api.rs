@@ -50,7 +50,9 @@ pub async fn status(cfg: &Config) -> Result<Status> {
     Ok(res.error_for_status()?.json().await?)
 }
 
-pub async fn transcribe(cfg: &Config, wav: Vec<u8>) -> Result<String> {
+/// `prompt` biases Whisper towards names, jargon and (when chunking) the
+/// text that came just before.
+pub async fn transcribe(cfg: &Config, wav: Vec<u8>, prompt: &str) -> Result<String> {
     if cfg.api_key.trim().is_empty() {
         return Err(anyhow!("No API key set. Open Settings from the menu bar icon."));
     }
@@ -63,8 +65,8 @@ pub async fn transcribe(cfg: &Config, wav: Vec<u8>) -> Result<String> {
     if !cfg.language.trim().is_empty() {
         form = form.text("language", cfg.language.trim().to_string());
     }
-    if !cfg.prompt.trim().is_empty() {
-        form = form.text("prompt", cfg.prompt.trim().to_string());
+    if !prompt.trim().is_empty() {
+        form = form.text("prompt", prompt.trim().to_string());
     }
 
     let res = client()

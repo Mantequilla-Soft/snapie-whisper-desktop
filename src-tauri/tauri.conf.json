@@ -15,7 +15,7 @@
         "title": "Snapie Whisper",
         "url": "index.html",
         "width": 480,
-        "height": 640,
+        "height": 760,
         "resizable": false,
         "visible": false
       },
@@ -23,7 +23,7 @@
         "label": "pill",
         "title": "Snapie Whisper",
         "url": "pill.html",
-        "width": 240,
+        "width": 340,
         "height": 56,
         "decorations": false,
         "transparent": true,
