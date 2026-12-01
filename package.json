@@ -1,0 +1,14 @@
+{
+  "name": "snapie-whisper",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build --bundles app --config src-tauri/tauri.macos-dev.conf.json",
+    "build:release": "tauri build",
+    "install-app": "pkill -f \"MacOS/snapie-whisper\"; ditto \"src-tauri/target/release/bundle/macos/Snapie Whisper.app\" \"/Applications/Snapie Whisper.app\" && open \"/Applications/Snapie Whisper.app\""
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0"
+  }
+}

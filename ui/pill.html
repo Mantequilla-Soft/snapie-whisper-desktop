@@ -1,0 +1,59 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; background: transparent; overflow: hidden; }
+  body { font: 500 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; -webkit-user-select: none; cursor: default; }
+  .pill {
+    position: absolute; inset: 6px;
+    display: flex; align-items: center; gap: 10px;
+    padding: 0 16px;
+    border-radius: 22px;
+    background: rgba(24, 22, 20, 0.92);
+    color: #f4efe9;
+    box-shadow: 0 0 0 0.5px rgba(255,255,255,0.12) inset;
+  }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #ff5a3c; flex: none; }
+  .recording .dot, .locked .dot { animation: pulse 1.2s ease-in-out infinite; }
+  .transcribing .dot { background: #ffb347; animation: spin 0.9s linear infinite; border-radius: 2px; }
+  .error .dot { background: #ffb347; }
+  .bars { display: flex; align-items: center; gap: 3px; height: 24px; flex: none; }
+  .bars span { width: 3px; height: 4px; border-radius: 2px; background: #f4efe9; transition: height 60ms linear; }
+  .transcribing .bars, .error .bars { display: none; }
+  .msg { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0.9; }
+  @keyframes pulse { 50% { opacity: 0.35; } }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+  <div class="pill recording" id="pill">
+    <div class="dot"></div>
+    <div class="bars" id="bars"></div>
+    <div class="msg" id="msg">Listening…</div>
+  </div>
+<script>
+  const bars = document.getElementById('bars');
+  const N = 9;
+  const levels = new Array(N).fill(0);
+  for (let i = 0; i < N; i++) bars.appendChild(document.createElement('span'));
+  const { listen } = window.__TAURI__.event;
+
+  listen('level', (e) => {
+    levels.shift();
+    levels.push(e.payload);
+    bars.childNodes.forEach((b, i) => {
+      const v = levels[i] * (0.6 + 0.4 * Math.sin(i * 1.7));
+      b.style.height = Math.max(4, Math.min(24, 4 + Math.abs(v) * 28)) + 'px';
+    });
+  });
+
+  listen('pill-state', (e) => {
+    const { state, message } = e.payload;
+    document.getElementById('pill').className = 'pill ' + state;
+    document.getElementById('msg').textContent = message;
+    if (state === 'recording') levels.fill(0);
+  });
+</script>
+</body>
+</html>

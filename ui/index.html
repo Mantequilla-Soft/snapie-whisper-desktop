@@ -1,0 +1,132 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Snapie Whisper</title>
+<style>
+  :root {
+    --bg: #faf8f5; --fg: #1f1c19; --muted: #6f6861; --line: #e4ded6;
+    --field: #ffffff; --accent: #e0662a; --ok: #2f8a4c; --bad: #c0392b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1c1a18; --fg: #f1ece6; --muted: #a39b92; --line: #35312d; --field: #262320; --ok: #5cc27c; --bad: #ff7b6b; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; background: var(--bg); color: var(--fg); font: 14px -apple-system, BlinkMacSystemFont, sans-serif; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  label { display: block; font-weight: 600; margin: 14px 0 6px; }
+  .hint { color: var(--muted); font-size: 12px; font-weight: 400; margin-top: 4px; }
+  input[type=text], input[type=password] {
+    width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px;
+    background: var(--field); color: var(--fg); font: inherit;
+  }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .check { display: flex; gap: 8px; align-items: center; margin-top: 14px; font-weight: 400; }
+  button {
+    padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--field); color: var(--fg); font: inherit; cursor: pointer;
+  }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .actions { display: flex; gap: 8px; margin-top: 22px; }
+  #status { margin-top: 12px; min-height: 20px; font-size: 13px; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); }
+  .perm { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--line); }
+  .perm .row { justify-content: space-between; margin: 6px 0; }
+  code { font-size: 12px; }
+</style>
+</head>
+<body>
+  <h1>Snapie Whisper</h1>
+  <p class="sub">Hold the hotkey and talk. Release, and the text is typed where your cursor is. Tap it quickly instead to keep listening until you tap again.</p>
+
+  <label for="api_base">Server</label>
+  <input type="text" id="api_base" spellcheck="false">
+
+  <label for="api_key">API key</label>
+  <input type="password" id="api_key" spellcheck="false" placeholder="sk_…">
+  <div class="hint">Prototype only: the key is saved in a local file. Hive login replaces this later.</div>
+
+  <label for="hotkey">Hotkey</label>
+  <input type="text" id="hotkey" spellcheck="false">
+  <div class="hint" id="hotkey-hint"></div>
+
+  <label for="language">Language</label>
+  <input type="text" id="language" spellcheck="false" placeholder="Auto-detect (or e.g. en, es)">
+
+  <label for="prompt">Custom words</label>
+  <input type="text" id="prompt" spellcheck="false">
+  <div class="hint">Names and jargon Whisper should expect, separated by commas.</div>
+
+  <label class="check"><input type="checkbox" id="restore_clipboard"> Restore my clipboard after pasting</label>
+
+  <div class="actions">
+    <button class="primary" id="save">Save</button>
+    <button id="test">Test connection</button>
+  </div>
+  <div id="status"></div>
+
+  <div class="perm" id="wayland" hidden>
+    <strong>Wayland</strong>
+    <div class="hint">Wayland only lets the hotkey work while an X11 app is focused. For a hotkey that works everywhere, add a keyboard shortcut in your desktop settings that runs <code>snapie-whisper --toggle</code> (press once to start, again to finish). To paste automatically, install <code>wtype</code> (Sway, Hyprland, KDE) or <code>ydotool</code>. Otherwise the text is copied and you press Ctrl+V.</div>
+  </div>
+
+  <div class="perm" id="mac-perms" hidden>
+    <strong>macOS permissions</strong>
+    <div class="row"><span>Accessibility (to paste for you): <b id="ax">…</b></span><button id="ax-btn">Allow…</button></div>
+    <div class="row"><span>Microphone: asked the first time you dictate</span><button id="mic-btn">Open settings</button></div>
+  </div>
+
+<script>
+  const { invoke } = window.__TAURI__.core;
+  const fields = ['api_base', 'api_key', 'hotkey', 'language', 'prompt'];
+  const $ = (id) => document.getElementById(id);
+
+  function read() {
+    const cfg = {};
+    fields.forEach((f) => (cfg[f] = $(f).value.trim()));
+    cfg.restore_clipboard = $('restore_clipboard').checked;
+    return cfg;
+  }
+  function say(text, cls) { const s = $('status'); s.textContent = text; s.className = cls || ''; }
+
+  async function load() {
+    const p = await invoke('platform_info');
+    const mac = p.os === 'macos';
+    $('hotkey').placeholder = p.default_hotkey;
+    $('hotkey-hint').textContent = mac
+      ? 'Examples: Alt+Space, Ctrl+Alt+Space, Cmd+Shift+D. Alt is the Option key.'
+      : 'Examples: Ctrl+Shift+Space, Ctrl+Alt+D, Super+H.';
+    $('mac-perms').hidden = !mac;
+    $('wayland').hidden = !p.wayland;
+    const cfg = await invoke('get_config');
+    fields.forEach((f) => ($(f).value = cfg[f] ?? ''));
+    $('restore_clipboard').checked = !!cfg.restore_clipboard;
+    if (mac) refreshAx();
+  }
+  async function refreshAx() {
+    const ok = await invoke('accessibility_status', { prompt: false });
+    $('ax').textContent = ok ? 'allowed' : 'not allowed';
+    $('ax').className = ok ? 'ok' : 'bad';
+    $('ax-btn').style.display = ok ? 'none' : '';
+  }
+
+  $('save').onclick = async () => {
+    try { await invoke('save_config', { cfg: read() }); say('Saved.', 'ok'); }
+    catch (e) { say(String(e), 'bad'); }
+  };
+  $('test').onclick = async () => {
+    say('Testing…');
+    try { say(await invoke('test_connection', { cfg: read() }), 'ok'); }
+    catch (e) { say(String(e), 'bad'); }
+  };
+  $('ax-btn').onclick = async () => {
+    await invoke('accessibility_status', { prompt: true });
+    await invoke('open_settings_pane', { pane: 'accessibility' });
+  };
+  $('mic-btn').onclick = () => invoke('open_settings_pane', { pane: 'microphone' });
+  window.addEventListener('focus', () => { if (!$('mac-perms').hidden) refreshAx(); });
+  load();
+</script>
+</body>
+</html>
